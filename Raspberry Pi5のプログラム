@@ -1,0 +1,240 @@
+import csv
+import math
+import os
+import time
+from datetime import datetime
+import matplotlib.pyplot as plt
+from gpiozero import AngularServo, DistanceSensor
+
+# ==========================================
+# 1. 設定定数（環境に合わせて書き換えてください）
+# ==========================================
+# GPIOピン番号（BCM番号）
+TRIG_PIN = 23          # 超音波センサー Trigピン
+ECHO_PIN = 24          # 超音波センサー Echoピン
+SERVO_PIN = 18         # サーボモーター 信号線ピン
+
+# サーボモーターのパルス幅設定（一般的なSG90系マイクロサーボの目安）
+MIN_PULSE_WIDTH = 0.5 / 1000
+MAX_PULSE_WIDTH = 2.5 / 1000
+
+# スキャン設定
+ANGLE_MIN = 0          # 開始角度（度）: 0度＝真右
+ANGLE_MAX = 180        # 終了角度（度）: 180度＝真左
+ANGLE_STEP = 2         # 回転角度の刻み幅（度）
+SERVO_WAIT_SEC = 0.06  # サーボ移動後の待機時間（秒）※ブレる場合は増やす
+
+# 距離計測・ノイズ除去設定
+MAX_DISTANCE_CM = 200.0   # 最大計測距離（cm）※これ以上は検知なしとみなす
+ISOLATION_RADIUS_CM = 10.0  # 孤立点とみなす半径（cm）
+
+# グラフ表示・保存設定
+PLOT_RANGE_CM = 150    # グラフの描画範囲（±150cm）※実験環境の広さに合わせる
+OUTPUT_DIR = "scan_results"  # 結果の保存先フォルダ
+
+
+# ==========================================
+# 2. 計測モード選択
+# ==========================================
+def select_scan_count():
+    """実行時に計測回数（1, 3, 5, 10）を選択する"""
+    valid_counts = [1, 3, 5, 10]
+    while True:
+        print("\n=== 実測図スキャンプログラム ===")
+        print("計測回数（スキャンパス数）を選択してください: 1, 3, 5, 10")
+        choice = input("計測回数を入力 > ").strip()
+        if choice.isdigit() and int(choice) in valid_counts:
+            return int(choice)
+        print("エラー: 1, 3, 5, 10 のいずれかを入力してください。")
+
+
+# ==========================================
+# 3. サーボ制御・距離計測・座標変換
+# ==========================================
+def run_scans(servo, sensor, scan_count):
+    """指定回数だけ往復スキャンを実行し、直交座標 (x, y) を含む生データを返す"""
+    raw_data = []  # 各要素: [scan_num, angle_deg, distance_cm, x_cm, y_cm]
+
+    # 初期位置（0度）へ移動
+    servo.angle = ANGLE_MIN
+    time.sleep(0.5)
+
+    start_time = time.time()
+
+    for scan_idx in range(1, scan_count + 1):
+        print(f"スキャン実行中... ({scan_idx} / {scan_count} 回目)")
+
+        # 奇数回は 0度 -> 180度、偶数回は 180度 -> 0度（効率的な往復スキャン）
+        if scan_idx % 2 == 1:
+            angles = range(ANGLE_MIN, ANGLE_MAX + 1, ANGLE_STEP)
+        else:
+            angles = range(ANGLE_MAX, ANGLE_MIN - 1, -ANGLE_STEP)
+
+        for angle in angles:
+            servo.angle = angle
+            time.sleep(SERVO_WAIT_SEC)
+
+            # gpiozeroのdistanceはメートル単位で返るためcmに変換
+            dist_cm = sensor.distance * 100.0
+
+            # 最大計測距離付近は「対象物なし（タイムアウト）」として除外
+            if dist_cm < (MAX_DISTANCE_CM - 2.0):
+                rad = math.radians(angle)
+                x_cm = dist_cm * math.cos(rad)
+                y_cm = dist_cm * math.sin(rad)
+
+                raw_data.append([
+                    scan_idx,
+                    angle,
+                    round(dist_cm, 2),
+                    round(x_cm, 2),
+                    round(y_cm, 2)
+                ])
+
+    elapsed_time = time.time() - start_time
+    # 終了後に正面（90度）へ戻す
+    servo.angle = 90
+    time.sleep(0.3)
+
+    return raw_data, elapsed_time
+
+
+# ==========================================
+# 4. 孤立点除去アルゴリズム
+# ==========================================
+def filter_isolated_points(raw_data, scan_count):
+    """
+    scan_count == 1 の場合はそのまま返す。
+    scan_count >= 3 の場合は、半径10cm以内に他の点が1つもない点を削除する。
+    """
+    if scan_count == 1:
+        return list(raw_data)
+
+    filtered_data = []
+    total_points = len(raw_data)
+
+    for i in range(total_points):
+        x1, y1 = raw_data[i][3], raw_data[i][4]
+        has_neighbor = False
+
+        for j in range(total_points):
+            if i == j:
+                continue  # 自分自身は比較対象から除外
+
+            x2, y2 = raw_data[j][3], raw_data[j][4]
+            # 2点間のユークリッド距離を計算
+            if math.hypot(x1 - x2, y1 - y2) <= ISOLATION_RADIUS_CM:
+                has_neighbor = True
+                break  # 1つでも見つかれば生存確定
+
+        if has_neighbor:
+            filtered_data.append(raw_data[i])
+
+    return filtered_data
+
+
+# ==========================================
+# 5. CSV保存とグラフ描画（PNG保存）
+# ==========================================
+def save_csv(filepath, data):
+    """計測データをCSVファイルに保存する"""
+    header = ["scan_num", "angle_deg", "distance_cm", "x_cm", "y_cm"]
+    with open(filepath, mode="w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(header)
+        writer.writerows(data)
+
+
+def save_map_image(filepath, raw_data, filtered_data, scan_count, elapsed_time):
+    """処理後の点群マップを描画してPNG画像として保存する"""
+    fig, ax = plt.subplots(figsize=(8, 6), dpi=150)
+
+    # 処理後の点群をプロット
+    if filtered_data:
+        fx = [row[3] for row in filtered_data]
+        fy = [row[4] for row in filtered_data]
+        ax.scatter(fx, fy, c="royalblue", s=18, alpha=0.8, label="Filtered Points")
+
+    # センサーの設置位置（原点）をプロット
+    ax.scatter([0], [0], c="red", marker="^", s=100, zorder=5, label="Sensor (0, 0)")
+
+    # グラフの装飾（ラズパイ環境での文字化け防止のため英語表記にしています）
+    raw_count = len(raw_data)
+    filtered_count = len(filtered_data)
+    mode_text = "No Filter (Baseline)" if scan_count == 1 else f"Radius <= {ISOLATION_RADIUS_CM}cm Filter"
+
+    ax.set_title(
+        f"Sonar Map (Scans: {scan_count} | Time: {elapsed_time:.1f}s)\n"
+        f"Points: {raw_count} (Raw) -> {filtered_count} (Filtered) [{mode_text}]",
+        fontsize=11
+    )
+    ax.set_xlabel("X [cm]")
+    ax.set_ylabel("Y [cm]")
+
+    # 1回・3回・5回・10回で見た目を正確に比較できるよう軸範囲と縦横比を固定
+    ax.set_xlim(-PLOT_RANGE_CM, PLOT_RANGE_CM)
+    ax.set_ylim(-10, PLOT_RANGE_CM)
+    ax.set_aspect("equal", adjustable="box")
+    ax.grid(True, linestyle="--", alpha=0.5)
+    ax.legend(loc="upper right")
+
+    plt.tight_layout()
+    plt.savefig(filepath)
+    plt.close(fig)
+
+
+# ==========================================
+# 6. メイン実行処理
+# ==========================================
+def main():
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    scan_count = select_scan_count()
+
+    # ハードウェアの初期化
+    servo = AngularServo(
+        SERVO_PIN,
+        min_angle=ANGLE_MIN,
+        max_angle=ANGLE_MAX,
+        min_pulse_width=MIN_PULSE_WIDTH,
+        max_pulse_width=MAX_PULSE_WIDTH
+    )
+    sensor = DistanceSensor(
+        echo=ECHO_PIN,
+        trigger=TRIG_PIN,
+        max_distance=MAX_DISTANCE_CM / 100.0
+    )
+
+    try:
+        # 1. スキャン実行
+        raw_data, elapsed_time = run_scans(servo, sensor, scan_count)
+
+        # 2. 孤立点除去
+        filtered_data = filter_isolated_points(raw_data, scan_count)
+
+        # 3. ファイル名の生成（例: scan05_20261120_171500_raw.csv）
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        base_name = f"scan{scan_count:02d}_{timestamp}"
+
+        raw_csv_path = os.path.join(OUTPUT_DIR, f"{base_name}_raw.csv")
+        filtered_csv_path = os.path.join(OUTPUT_DIR, f"{base_name}_filtered.csv")
+        png_path = os.path.join(OUTPUT_DIR, f"{base_name}_map.png")
+
+        # 4. データ保存と画像出力
+        save_csv(raw_csv_path, raw_data)
+        save_csv(filtered_csv_path, filtered_data)
+        save_map_image(png_path, raw_data, filtered_data, scan_count, elapsed_time)
+
+        print("\n=== 計測完了 ===")
+        print(f"所要時間     : {elapsed_time:.2f} 秒")
+        print(f"処理前の点数 : {len(raw_data)} 点")
+        print(f"処理後の点数 : {len(filtered_data)} 点")
+        print(f"保存先       : {OUTPUT_DIR}/ フォルダ内にCSVとPNGを保存しました。")
+
+    finally:
+        # 終了時に必ずGPIOリソースを解放
+        servo.close()
+        sensor.close()
+
+
+if __name__ == "__main__":
+    main()
